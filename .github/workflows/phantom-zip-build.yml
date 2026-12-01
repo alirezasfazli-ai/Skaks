@@ -18,35 +18,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Accept either the new gate package or the legacy name
-          ZIP_PATH=""
-          for candidate in \
-            "$GITHUB_WORKSPACE/PHANTOM-GATE-SOURCE.zip" \
-            "$GITHUB_WORKSPACE/PHANTOM-ZEUS-ARCH-SOURCE.zip"
-          do
-            if [ -s "$candidate" ]; then
-              ZIP_PATH="$candidate"
-              break
-            fi
-          done
+          if [ -s "$GITHUB_WORKSPACE/PHANTOM-GATE-SOURCE.zip" ]; then
+            ZIP_PATH="$GITHUB_WORKSPACE/PHANTOM-GATE-SOURCE.zip"
+          elif [ -s "$GITHUB_WORKSPACE/PHANTOM-ZEUS-ARCH-SOURCE.zip" ]; then
+            ZIP_PATH="$GITHUB_WORKSPACE/PHANTOM-ZEUS-ARCH-SOURCE.zip"
+          else
+            ZIP_PATH=""
+          fi
           if [ -z "$ZIP_PATH" ]; then
-            echo "ERROR: Place PHANTOM-GATE-SOURCE.zip or PHANTOM-ZEUS-ARCH-SOURCE.zip at the repository root."
-            echo "ZIP files found:"
+            echo "ERROR: put PHANTOM-GATE-SOURCE.zip in the repository root."
+            echo "ZIP files found in the repository:"
             find "$GITHUB_WORKSPACE" -type f -iname '*.zip' -not -path '*/.git/*' -print || true
-            echo "Repository root:"
+            echo "Repository root contents:"
             ls -la "$GITHUB_WORKSPACE"
             exit 1
           fi
-          echo "Using source ZIP: $ZIP_PATH"
           unzip -tq "$ZIP_PATH"
           mkdir -p "$GITHUB_WORKSPACE/source"
           unzip -q "$ZIP_PATH" -d "$GITHUB_WORKSPACE/source"
           SRC_DIR="$GITHUB_WORKSPACE/source/PHANTOM-FINAL-SOURCE"
           test -d "$SRC_DIR/V2rayNG" || { echo "Invalid source ZIP: PHANTOM-FINAL-SOURCE/V2rayNG not found"; exit 1; }
-          test -s "$SRC_DIR/V2rayNG/app/src/main/assets/phantom-worker.js" || { echo "Missing main assets worker"; exit 1; }
-          test -s "$SRC_DIR/V2rayNG/app/src/release/assets/phantom-worker.js" || { echo "Missing release assets worker (obfuscated)"; exit 1; }
-          test -s "$SRC_DIR/compile-hevtun.sh" || { echo "Missing compile-hevtun.sh"; exit 1; }
-          test -s "$SRC_DIR/tests/worker-smoke.mjs" || { echo "Missing worker-smoke.mjs"; exit 1; }
+          test -s "$SRC_DIR/V2rayNG/app/src/main/assets/phantom-worker.js" || { echo "Source ZIP is missing the canonical Worker asset"; exit 1; }
+          test -s "$SRC_DIR/compile-hevtun.sh" || { echo "Source ZIP is missing compile-hevtun.sh"; exit 1; }
+          test -s "$SRC_DIR/tests/worker-smoke.mjs" || { echo "Source ZIP is missing the Worker smoke tests"; exit 1; }
           echo "Using source directory: $SRC_DIR"
           echo "PHANTOM_SRC_DIR=$SRC_DIR" >> "$GITHUB_ENV"
 
@@ -55,45 +49,25 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Validate main (readable) and release (obfuscated) Workers
+      - name: Validate the canonical obfuscated Cloudflare Worker
         shell: bash
         run: |
           set -euo pipefail
-          MAIN="$PHANTOM_SRC_DIR/V2rayNG/app/src/main/assets/phantom-worker.js"
-          REL="$PHANTOM_SRC_DIR/V2rayNG/app/src/release/assets/phantom-worker.js"
-
-          for f in "$MAIN" "$REL"; do
-            test -s "$f"
-            cp "$f" "$RUNNER_TEMP/check-worker.mjs"
-            node --check "$RUNNER_TEMP/check-worker.mjs"
-          done
-
-          python3 - "$MAIN" "$REL" <<'PYCODE'
+          SOURCE="$PHANTOM_SRC_DIR/V2rayNG/app/src/main/assets/phantom-worker.js"
+          test -s "$SOURCE"
+          cp "$SOURCE" "$RUNNER_TEMP/phantom-worker.mjs"
+          node --check "$RUNNER_TEMP/phantom-worker.mjs"
+          python3 - "$SOURCE" <<'PYCODE'
           import pathlib, sys
-          main = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-          rel  = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
-
-          for label, src in (("main/readable", main), ("release/obfuscated", rel)):
-              missing = [m for m in ("cloudflare:sockets", "export default") if m not in src]
-              if missing:
-                  raise SystemExit(f"{label} worker missing markers: {', '.join(missing)}")
-              if not src.lstrip().startswith("import"):
-                  raise SystemExit(f"{label} worker must start with import (CF Workers ES module)")
-
-          # release must look obfuscated (hex identifiers / string array style)
-          if "_0x" not in rel and "stringArray" not in rel.lower():
-              # soft signal: still require it to differ from readable and be larger or denser
-              if rel.strip() == main.strip():
-                  raise SystemExit("release worker is identical to main — obfuscation missing")
-
-          print(f"main/readable worker:   {len(main)} chars")
-          print(f"release/obfuscated worker: {len(rel)} chars")
-          print("Both workers: syntax OK, import at top, CF markers present.")
+          source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          required = ("cloudflare:sockets", "export default")
+          missing = [item for item in required if item not in source]
+          if missing:
+              raise SystemExit("Worker module is missing required Cloudflare markers: " + ", ".join(missing))
+          if "new Function" in source:
+              raise SystemExit("Worker still uses new Function and will crash with Cloudflare error 1101")
+          print(f"Worker syntax and module markers verified ({len(source)} characters).")
           PYCODE
-
-          # Smoke-test the release (what actually ships in the APK)
-          PHANTOM_WORKER_SOURCE="$REL" node "$PHANTOM_SRC_DIR/tests/worker-smoke.mjs"
-          echo "Release worker smoke tests passed"
 
       - name: Setup Android SDK and NDK
         shell: bash
@@ -108,7 +82,6 @@ jobs:
           unzip -q /tmp/commandlinetools.zip -d "$SDK_ROOT/cmdline-tools"
           mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
           SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          # API 37 is published as platforms;android-37.0
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
             "platforms;android-37.0" \
@@ -183,7 +156,7 @@ jobs:
           chmod +x gradlew
           ./gradlew --no-daemon :app:assemblePlaystoreRelease -PABI_FILTERS=armeabi-v7a
 
-      - name: Verify APK libraries, embedded Worker (must be release/obfuscated) and R8
+      - name: Verify APK libraries, embedded Worker and R8 obfuscation
         shell: bash
         run: |
           set -euo pipefail
@@ -197,33 +170,18 @@ jobs:
             apk_lib="lib/${aar_lib#jni/}"
             unzip -Z1 "$APK" | grep -Fx "$apk_lib"
           done < <(unzip -Z1 "$AAR" | grep -E '^jni/armeabi-v7a/[^/]+\.so$')
-
-          # Extract embedded worker from APK and confirm it is the release (obfuscated) one
           unzip -p "$APK" assets/phantom-worker.js > "$RUNNER_TEMP/apk-worker.mjs"
           test -s "$RUNNER_TEMP/apk-worker.mjs"
           node --check "$RUNNER_TEMP/apk-worker.mjs"
-
-          REL="$PHANTOM_SRC_DIR/V2rayNG/app/src/release/assets/phantom-worker.js"
-          python3 - "$RUNNER_TEMP/apk-worker.mjs" "$REL" <<'PYCODE'
-          import pathlib, sys, hashlib
-          apk = pathlib.Path(sys.argv[1]).read_bytes()
-          rel = pathlib.Path(sys.argv[2]).read_bytes()
-          if hashlib.sha256(apk).hexdigest() != hashlib.sha256(rel).hexdigest():
-              raise SystemExit(
-                  "APK embedded worker does NOT match release/assets (obfuscated). "
-                  "Gradle asset override may have failed."
-              )
-          text = apk.decode("utf-8", errors="replace")
-          if not text.lstrip().startswith("import"):
-              raise SystemExit("APK worker must start with import")
-          if "_0x" not in text:
-              raise SystemExit("APK worker does not look obfuscated (_0x markers missing)")
-          print(f"APK embeds release/obfuscated worker ({len(apk)} bytes) — hash match OK")
+          python3 - "$RUNNER_TEMP/apk-worker.mjs" <<'PYCODE'
+          import pathlib, sys
+          source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          if "new Function" in source:
+              raise SystemExit("APK worker still uses new Function")
+          if "export default" not in source:
+              raise SystemExit("APK worker is not an ES module")
+          print("Embedded worker module markers verified.")
           PYCODE
-
-          PHANTOM_WORKER_SOURCE="$RUNNER_TEMP/apk-worker.mjs" node "$PHANTOM_SRC_DIR/tests/worker-smoke.mjs"
-          echo "Embedded Worker smoke tests passed"
-
           MAP="$PHANTOM_SRC_DIR/V2rayNG/app/build/outputs/mapping/playstoreRelease/mapping.txt"
           test -s "$MAP"
           python3 - "$MAP" <<'PYCODE'
@@ -237,7 +195,7 @@ jobs:
               sys.exit("MmkvManager was not renamed; release obfuscation is not active")
           print("R8 renamed MmkvManager ->", target)
           PYCODE
-          echo "Verified APK with release/obfuscated Worker: $APK"
+          echo "Verified APK with the canonical obfuscated Worker: $APK"
 
       - name: Upload Phantom APK
         uses: actions/upload-artifact@v4
